@@ -11,8 +11,8 @@ android {
         applicationId "com.local.ktv"
         minSdk 19
         targetSdk 25
-        versionCode 42
-        versionName "1.5.10"
+        versionCode 43
+        versionName "1.6.0"
         ndk {
             // 双 ABI 打包:兼容 64 位(Exynos 1580 等 arm64-v8a)与 32 位设备(极米 Play 超越版
             // 的 Amlogic 950X2/S905X2 采用 32 位 Android 用户态,必须包含 armeabi-v7a,否则
@@ -82,6 +82,8 @@ android {
         abortOnError true
     }
 
+    testOptions.unitTests.includeAndroidResources = true
+
     // 启用 BuildConfig 生成,供 AboutFragment 读取版本号/版本Code等信息
     buildFeatures {
         buildConfig = true
@@ -115,5 +117,6 @@ dependencies {
     implementation "com.google.zxing:core:3.5.3"
     implementation "com.liulishuo.okdownload:okdownload:1.0.7"
     testImplementation "junit:junit:4.13.2"
+    testImplementation "org.robolectric:robolectric:4.14.1"
 
 }

@@ -1,9 +1,9 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => document.querySelectorAll(selector);
 const uiState = {
-  page: 1, query: "", searchMode: "song", busy: false,
+  page: 1, query: "", searchMode: "all", busy: false,
   hotPage: 1, hotPageSize: 10, hotBusy: false,
-  visible: true, connected: false, eqEnabled: false,
+  connected: false, heartbeatFailures: 0, orderStates: {}, cachedQueueIds: new Set(), eqEnabled: false,
   equalizer: null, searchAbort: null, searchKey: ""
 };
 
@@ -28,8 +28,8 @@ async function api(path, options = {}) {
     ...options
   });
   const data = await response.json();
-  if (!response.ok || data.ok === false) throw new Error(data.error || "操作失败");
   setConnected(true);
+  if (!response.ok || data.ok === false) throw new Error(data.error || "操作失败");
   return data;
 }
 
@@ -40,14 +40,31 @@ function toast(text) {
   window.setTimeout(() => element.classList.remove("show"), 1600);
 }
 
+const orderLabels = { queued: "已入队", downloading: "下载中", failed: "下载失败 · 重试" };
+function updateOrderButtons() {
+  document.querySelectorAll(".song .order").forEach((button) => {
+    const state = uiState.orderStates[button.closest(".song").dataset.id];
+    button.textContent = orderLabels[state] || "点歌";
+    if (uiState.cachedQueueIds.has(button.closest(".song").dataset.id)) {
+      const badge = button.closest(".song").querySelector(".cache-status");
+      if (badge) badge.textContent = " · 已缓存";
+    }
+    button.disabled = button.dataset.sending === "1" || state === "queued" || state === "downloading";
+  });
+}
+
 function songRow(song, queue = false, current = false, index = 0, ranking = false) {
   const number = current ? "♪" : String(index + 1).padStart(2, "0");
+  const orderState = uiState.orderStates[song.id];
+  const disabled = orderState === "queued" || orderState === "downloading";
+  const local = song.local || uiState.cachedQueueIds.has(song.id);
+  const cacheLabel = queue ? "" : `<span class="cache-status"> · ${local ? "已缓存" : "需下载"}</span>`;
   const actions = queue && !current
     ? '<button class="top">置顶</button><button class="delete" aria-label="删除">×</button>'
-    : !queue ? '<button class="order">点歌</button>' : "";
+    : !queue ? `<button class="order" ${disabled ? "disabled" : ""}>${orderLabels[orderState] || "点歌"}</button>` : "";
   return `<div class="song${ranking && index < 3 ? " podium" : ""}" data-id="${escapeHtml(song.id)}">
     <div class="song-index">${number}</div>
-    <div class="info">${current ? '<span class="playing">正在播放</span>' : ""}<b>${escapeHtml(song.title)}</b><p>${escapeHtml(song.singer)}${song.language ? " · " + escapeHtml(song.language) : ""}</p></div>
+    <div class="info">${current ? '<span class="playing">正在播放</span>' : ""}<b>${escapeHtml(song.title)}</b><p>${escapeHtml(song.singer)}${song.language ? " · " + escapeHtml(song.language) : ""}${cacheLabel}</p></div>
     ${actions}
   </div>`;
 }
@@ -60,9 +77,21 @@ function openPage(name) {
   if (name === "search" && !$("#hotList").children.length) loadHot(1);
 }
 
+let refreshing = false;
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  const controller = new AbortController();
+  const timeout = window.setTimeout(() => controller.abort(), 6000);
   try {
-    const data = await api("/api/v1/state");
+    const data = await api("/api/v1/state", { signal: controller.signal });
+    uiState.heartbeatFailures = 0;
+    const previousCount = uiState.queueSize;
+    uiState.queueSize = data.queueSize;
+    uiState.orderStates = data.orderStates || {};
+    uiState.cachedQueueIds = new Set(data.cachedQueueIds || []);
+    updateOrderButtons();
+    if (previousCount !== data.queueSize && $("#queue").classList.contains("active")) loadQueue();
     const current = data.current || {};
     const count = data.queueSize || 0;
     $("#nowTitle").textContent = current.title || "暂无歌曲";
@@ -86,7 +115,10 @@ async function refresh() {
     uiState.equalizer = data.equalizer;
     if (!$("#eqBody")?.classList.contains("hidden")) renderEqualizer(data.equalizer);
   } catch (_) {
-    setConnected(false);
+    if (++uiState.heartbeatFailures >= 3) setConnected(false);
+  } finally {
+    window.clearTimeout(timeout);
+    refreshing = false;
   }
 }
 
@@ -203,6 +235,7 @@ async function updateAudio(values) {
 }
 
 async function search(reset = true) {
+  if (!reset && uiState.busy) return;
   if (reset) {
     const nextQuery = $("#query").value.trim();
     if (!nextQuery) {
@@ -221,7 +254,7 @@ async function search(reset = true) {
     uiState.searchKey = key;
     $("#results").innerHTML = "";
     $("#searchResultBlock").classList.remove("hidden");
-    $("#resultTitle").textContent = uiState.searchMode === "singer" ? "歌手搜索结果" : "歌曲搜索结果";
+    $("#resultTitle").textContent = uiState.searchMode === "singer" ? "歌手搜索结果" : uiState.searchMode === "song" ? "歌曲搜索结果" : "综合搜索结果";
     $("#resultSummary").textContent = `正在搜索“${uiState.query}”`;
     $("#more").classList.add("hidden");
     if (uiState.searchAbort) uiState.searchAbort.abort();
@@ -233,6 +266,7 @@ async function search(reset = true) {
   try {
     const data = await api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=${requestedPage}&pageSize=20`, { signal });
     const rows = (data.songs || []).map((song, index) => songRow(song, false, false, (requestedPage - 1) * 20 + index)).join("");
+    if (signal?.aborted) return;
     if (rows) $("#results").insertAdjacentHTML("beforeend", rows);
     else if (reset) $("#results").innerHTML = '<div class="empty">没有找到相关歌曲<br><small>请更换关键词后重试</small></div>';
     $("#resultSummary").textContent = `“${uiState.query}”${data.hasMore ? "，还有更多" : ""}`;
@@ -241,14 +275,15 @@ async function search(reset = true) {
     // 预热下一页: 设备端会把它缓存下来, 用户点「更多」时基本瞬时。
     if (requestedPage === 1 && data.hasMore) {
       window.setTimeout(() => {
-        api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=2&pageSize=20`)
+        if (signal?.aborted) return;
+        api(`/api/v1/songs?q=${encodeURIComponent(uiState.query)}&type=${uiState.searchMode}&page=2&pageSize=20`, { signal })
           .catch(() => {});
       }, 500);
     }
   } catch (error) {
     // 被下一次搜索取消属于正常情况, 不弹提示。
     if (error && error.name !== "AbortError") toast(error.message);
-  } finally { uiState.busy = false; }
+  } finally { if (!signal?.aborted) uiState.busy = false; }
 }
 
 async function loadHot(page) {
@@ -294,9 +329,12 @@ document.addEventListener("click", async (event) => {
   if (button.dataset.action) playerAction(button.dataset.action);
   if (button.dataset.vocal) updateAudio({ vocalMode: button.dataset.vocal });
   if (button.dataset.searchMode) {
+    uiState.searchAbort?.abort();
+    uiState.busy = false;
+    uiState.searchKey = "";
     uiState.searchMode = button.dataset.searchMode;
     $$('[data-search-mode]').forEach((item) => item.classList.toggle("active", item === button));
-    $("#query").placeholder = uiState.searchMode === "singer" ? "输入歌手名或拼音" : "输入歌曲名或拼音";
+    $("#query").placeholder = uiState.searchMode === "singer" ? "输入歌手名或拼音" : uiState.searchMode === "song" ? "输入歌曲名或拼音" : "输入歌名、歌手或拼音";
     $("#query").value = "";
     $("#results").innerHTML = "";
     $("#searchResultBlock").classList.add("hidden");
@@ -305,10 +343,18 @@ document.addEventListener("click", async (event) => {
   }
   const row = button.closest(".song");
   if (row && button.classList.contains("order")) {
+    button.dataset.sending = "1";
+    button.disabled = true;
     try {
-      await api("/api/v1/queue", { method: "POST", body: JSON.stringify({ songId: row.dataset.id }) });
-      button.textContent = "已点"; button.disabled = true; toast("已加入歌单"); refresh();
+      const result = await api("/api/v1/queue", { method: "POST", body: JSON.stringify({ songId: row.dataset.id }) });
+      uiState.orderStates[row.dataset.id] = result.status;
+      toast(result.message);
     } catch (error) { toast(error.message); }
+    finally {
+      delete button.dataset.sending;
+      updateOrderButtons();
+      refresh();
+    }
   }
   if (row && button.classList.contains("top")) {
     try {
@@ -344,8 +390,24 @@ $("#eqCollapse")?.addEventListener("click", () => {
   // 展开时补一次渲染(收起期间轮询跳过了 EQ 的 DOM 更新)。
   if (!collapsed) renderEqualizer(uiState.equalizer);
 });
-document.addEventListener("visibilitychange", () => { uiState.visible = !document.hidden; if (uiState.visible) refresh(); });
-// 搜索进行中暂停状态轮询: 避免与设备端 1GB 曲库查询抢 I/O。
-window.setInterval(() => { if (uiState.visible && !uiState.busy) refresh(); }, 1000);
-refresh();
+let heartbeatTimer;
+let heartbeatRunning = false;
+async function heartbeat() {
+  if (heartbeatRunning) return;
+  window.clearTimeout(heartbeatTimer);
+  if (document.hidden) return;
+  heartbeatRunning = true;
+  try { await refresh(); }
+  finally {
+    heartbeatRunning = false;
+    if (!document.hidden) {
+      const delay = Math.min(8000, 1500 * (1 + uiState.heartbeatFailures));
+      heartbeatTimer = window.setTimeout(heartbeat, delay);
+    }
+  }
+}
+document.addEventListener("visibilitychange", heartbeat);
+window.addEventListener("pageshow", heartbeat);
+window.addEventListener("online", heartbeat);
+heartbeat();
 loadHot(1);

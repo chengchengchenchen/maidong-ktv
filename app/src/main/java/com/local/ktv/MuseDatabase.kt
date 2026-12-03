@@ -90,6 +90,38 @@ class MuseDatabase @JvmOverloads constructor(initialSourceFile: File? = null) {
         )
     }
 
+    private fun catalogMatch(keyword: String, mode: String, args: MutableList<String>): String {
+        val filters = mutableListOf<String>()
+        if (mode != "singer") filters += songKeywordCondition(keyword, args)
+        if (mode != "song") {
+            val singer = textKeywordCondition(keyword, "sg.", listOf("name", "name_cap", "name_full", "name_trim"), args)
+            filters += "s.id IN (SELECT r.song_id FROM singers sg JOIN song_singer_relations r " +
+                "ON r.singer_id=sg.id WHERE sg.deleted_at IS NULL AND $singer)"
+        }
+        return filters.joinToString(" OR ")
+    }
+
+    fun countCatalogMatches(keyword: String): Int {
+        val args = mutableListOf<String>()
+        val condition = catalogMatch(keyword, "all", args)
+        return count("SELECT COUNT(*) FROM (SELECT 1 FROM songs s WHERE s.deleted_at IS NULL " +
+            "AND ($condition) LIMIT $SEARCH_COUNT_CAP)", args.toTypedArray())
+    }
+
+    /** Apply the cache priority to the complete match set before taking a page. */
+    fun searchCatalog(keyword: String, mode: String, cachedIds: Set<String>, offset: Int, limit: Int): List<Song> {
+        val args = mutableListOf<String>()
+        val condition = catalogMatch(keyword, mode, args)
+        // The warmed device inventory can exceed SQLite's bind parameter limit.
+        val priority = if (cachedIds.isEmpty()) "" else {
+            val ids = cachedIds.joinToString(",") { android.database.DatabaseUtils.sqlEscapeString(it) }
+            "(s.id IN ($ids)) DESC, "
+        }
+        val order = RECOMMEND_ORDER.replace("ORDER BY ", "ORDER BY $priority")
+        return songs("$SONG_SELECT WHERE s.deleted_at IS NULL AND ($condition) " +
+            "$order, s.id LIMIT ? OFFSET ?", (args + limit.toString() + offset.toString()).toTypedArray())
+    }
+
     fun searchSongsBySingerKeyword(keyword: String?, offset: Int, limit: Int): MutableList<Song> {
         val query = keyword?.trim().orEmpty()
         if (query.isEmpty()) return mutableListOf()

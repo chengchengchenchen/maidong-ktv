@@ -44,11 +44,16 @@ class LocalRemoteServer(private val context: Context) {
     @Volatile private var lastError: String? = null
     @Volatile private var lastActivityAtMs = 0L
     private var server: ServerSocket? = null
-    private var callback: Callback? = null
+    @Volatile private var callback: Callback? = null
 
     @Synchronized
     fun start(address: String?, callback: Callback): Boolean {
-        if (running && address == boundAddress) return true
+        if (running && server?.isClosed == false && isPrivateIpv4(address)) {
+            this.callback = callback
+            boundAddress = address
+            lastError = null
+            return true
+        }
         stop()
         this.callback = callback
         if (!isPrivateIpv4(address)) {
@@ -58,31 +63,40 @@ class LocalRemoteServer(private val context: Context) {
         if (pool.isShutdown) pool = Executors.newCachedThreadPool()
         var candidate: ServerSocket? = null
         for (port in 8765..8775) {
+            val socket = ServerSocket()
             try {
-                candidate = ServerSocket(port, 32)
+                socket.reuseAddress = true
+                socket.bind(java.net.InetSocketAddress(port), 32)
+                candidate = socket
                 boundPort = port
                 break
             } catch (_: Exception) {
+                runCatching { socket.close() }
             }
         }
         if (candidate == null) {
             lastError = "端口 8765–8775 均被占用"
             return false
         }
-        server = candidate
+        val listener = candidate
+        val clients = pool
+        server = listener
         boundAddress = address
         lastError = null
         running = true
-        pool.execute {
+        clients.execute {
             try {
-                while (running) {
-                    val socket = server?.accept() ?: break
-                    pool.execute { handle(socket) }
+                while (!listener.isClosed) {
+                    val socket = listener.accept()
+                    try { clients.execute { handle(socket) } } catch (e: java.util.concurrent.RejectedExecutionException) {
+                        socket.close()
+                        break
+                    }
                 }
             } catch (e: Exception) {
-                if (running) lastError = e.message ?: "本地服务异常"
+                synchronized(this) { if (server === listener) lastError = e.message ?: "本地服务异常" }
             } finally {
-                running = false
+                synchronized(this) { if (server === listener) running = false }
             }
         }
         return true
@@ -220,7 +234,7 @@ class LocalRemoteServer(private val context: Context) {
     private fun write(socket: Socket, response: ApiResponse) {
         val bytes = response.bytes ?: response.body.toByteArray(Charsets.UTF_8)
         val reason = when (response.status) {
-            200 -> "OK"; 201 -> "Created"; 204 -> "No Content"; 400 -> "Bad Request"
+            200 -> "OK"; 201 -> "Created"; 202 -> "Accepted"; 204 -> "No Content"; 400 -> "Bad Request"
             403 -> "Forbidden"; 404 -> "Not Found"; 409 -> "Conflict"; else -> "Error"
         }
         val output = socket.getOutputStream()
@@ -236,6 +250,7 @@ class LocalRemoteServer(private val context: Context) {
 
     companion object {
         fun isPrivateIpv4(value: String?): Boolean = runCatching {
+            if (value.isNullOrBlank()) return@runCatching false
             val address = InetAddress.getByName(value)
             address is Inet4Address && isPrivateAddress(address)
         }.getOrDefault(false)
